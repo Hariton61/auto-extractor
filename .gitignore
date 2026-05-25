@@ -1,0 +1,26 @@
+# macOS
+.DS_Store
+__pycache__/
+*.pyc
+
+# Virtual environment
+venv/
+.venv/
+
+# Build output
+dist/
+build/
+*.spec
+*.app
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.jsonl
+
+# 7zz binary (users provide their own)
+resources/bin/7zz
+resources/bin/7z
+resources/bin/7za
