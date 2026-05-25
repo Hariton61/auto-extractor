@@ -2,20 +2,22 @@
 """
 auto_extract_gui.py — macOS 桌面解压工具 GUI
 
-通过 QProcess 调用 auto_extract CLI，不修改核心解压逻辑。
+支持源码运行和 PyInstaller 打包后运行。
 """
 
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import (
     QObject,
-    QProcess,
+    QThread,
     QTimer,
     Signal,
 )
@@ -45,50 +47,27 @@ APP_SUBTITLE = "自动识别、批量解压、修正后缀"
 WINDOW_WIDTH = 940
 WINDOW_HEIGHT = 700
 
-# Find the auto_extract CLI script (same directory as this script)
-SCRIPT_DIR = Path(__file__).resolve().parent
-CLI_SCRIPT = SCRIPT_DIR / "auto_extract"
-if not CLI_SCRIPT.is_file():
-    CLI_SCRIPT = SCRIPT_DIR / "auto_extract.py"
-
-# If not found alongside, try PATH
-if not CLI_SCRIPT.is_file():
-    _found = shutil.which("auto_extract")
-    if _found:
-        CLI_SCRIPT = Path(_found)
-
-# Find app_adapter
-ADAPTER_SCRIPT = SCRIPT_DIR / "app_adapter.py"
-
 # ── Adapter helpers ──────────────────────────────────────────────────────────
 
 def _resolve_7z_path(user_path: str | None = None) -> tuple[str, str]:
-    """Returns (path, status_label). Tries adapter, falls back to direct search."""
+    """Returns (path, status_label). Uses app_adapter if available."""
     if user_path:
         p = Path(user_path).expanduser().resolve()
         if p.is_file() and os.access(p, os.X_OK):
             return str(p), "已就绪：手动指定"
         return "", ""
 
-    # Try adapter first
-    if ADAPTER_SCRIPT.is_file():
-        try:
-            result = subprocess.run(
-                [sys.executable, str(ADAPTER_SCRIPT), "--json"],
-                capture_output=True, text=True, timeout=10,
-            )
-            if result.returncode == 0:
-                data = json.loads(result.stdout)
-                if data.get("ok") and data.get("path"):
-                    path = data["path"]
-                    # Determine status label
-                    if "resources/bin" in path:
-                        return path, "已就绪：内置 7zz"
-                    return path, "已就绪：系统 7z"
-        except Exception:
-            pass
+    # Try app_adapter via direct import (works in both dev and bundled modes)
+    try:
+        from app_adapter import find_7zz_path
+        path = find_7zz_path()
+        if "resources/bin" in path or ".app/Contents/Resources" in path or ".app/Contents/Frameworks" in path:
+            return path, "已就绪：内置 7zz"
+        return path, "已就绪：系统 7z"
+    except Exception:
+        pass
 
-    # Direct search
+    # Direct search as last resort
     for name in ["7zz", "7z", "7za"]:
         found = shutil.which(name)
         if found:
@@ -109,24 +88,79 @@ def _check_7z(path: str) -> dict:
     return {"ok": True, "issue": None}
 
 
-# ── QProcess Worker ──────────────────────────────────────────────────────────
+# ── Worker Thread ─────────────────────────────────────────────────────────
+
+class _ExtractRunner(QObject):
+    """Runs auto_extract.main() in a background thread, capturing stdout."""
+
+    line_ready = Signal(str)
+    runner_finished = Signal(int, str, str)  # exit_code, task_output_dir, log_path
+
+    def __init__(self, args: list, output_base: str, parent=None):
+        super().__init__(parent)
+        self._args = args
+        self._output_base = output_base
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        import contextlib
+
+        task_output_dir = ""
+        log_path = ""
+
+        class _Emitter:
+            def __init__(self, signal):
+                self._signal = signal
+                self._buf = ""
+            def write(self, s):
+                self._buf += s
+                while "\n" in self._buf:
+                    line, self._buf = self._buf.split("\n", 1)
+                    self._signal.emit(line)
+            def flush(self):
+                if self._buf:
+                    self._signal.emit(self._buf)
+                    self._buf = ""
+
+        emitter = _Emitter(self.line_ready)
+
+        old_argv = sys.argv
+        sys.argv = ["auto_extract"] + self._args
+
+        exit_code = 0
+        try:
+            import auto_extract
+            with contextlib.redirect_stdout(emitter):
+                auto_extract.main()
+        except SystemExit as e:
+            exit_code = e.code if e.code is not None else 0
+        except Exception:
+            exit_code = 1
+        finally:
+            sys.argv = old_argv
+            emitter.flush()
+
+        self.runner_finished.emit(exit_code, task_output_dir, log_path)
+
 
 class ExtractWorker(QObject):
-    """Wraps QProcess to run auto_extract CLI."""
+    """Runs auto_extract in a background thread, emitting progress signals."""
 
     log_line = Signal(str)
     status_update = Signal(str)
-    progress_update = Signal(int, int)  # current, total
-    file_update = Signal(str)           # current file being processed
-    finished = Signal(bool, dict)       # success, stats_dict
+    progress_update = Signal(int, int)
+    file_update = Signal(str)
+    finished = Signal(bool, dict)
     cancelled = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._process: QProcess | None = None
-        self._buffer = ""
+        self._thread: QThread | None = None
+        self._runner: _ExtractRunner | None = None
         self._current_progress = 0
-        self._total = 100
         self._was_cancelled = False
         self._task_output_dir = ""
         self._log_path = ""
@@ -143,8 +177,8 @@ class ExtractWorker(QObject):
     ):
         self._was_cancelled = False
         self._current_progress = 0
-        self._buffer = ""
-        self._output_base = output_dir  # store for later lookup
+        self._task_output_dir = ""
+        self._log_path = ""
 
         args = [
             str(input_dir),
@@ -160,30 +194,25 @@ class ExtractWorker(QObject):
         if not fix_extensions:
             args.append("--no-fix-extensions")
 
-        self._process = QProcess(self)
-        self._process.setProcessChannelMode(QProcess.MergedChannels)
-        self._process.readyReadStandardOutput.connect(self._on_stdout)
-        self._process.finished.connect(self._on_finished)
-        self._process.errorOccurred.connect(self._on_error)
-
         self.log_line.emit(f"[启动] auto_extract {' '.join(args)}")
         self.status_update.emit("正在启动...")
         self.progress_update.emit(0, 100)
 
-        self._process.start(sys.executable, [str(CLI_SCRIPT)] + args)
+        self._runner = _ExtractRunner(args, output_dir)
+        self._thread = QThread()
+        self._runner.moveToThread(self._thread)
+        self._thread.started.connect(self._runner.run)
+        self._runner.line_ready.connect(self._on_line)
+        self._runner.runner_finished.connect(self._on_thread_finished)
+        self._runner.runner_finished.connect(self._thread.quit)
+        self._thread.finished.connect(self._thread.deleteLater)
+        self._thread.start()
 
     def cancel(self):
         self._was_cancelled = True
-        if self._process and self._process.state() != QProcess.NotRunning:
+        if self._runner:
+            self._runner.cancel()
             self.log_line.emit("[取消] 正在终止任务...")
-            self._process.terminate()
-            # If still running after 3s, kill
-            QTimer.singleShot(3000, self._force_kill)
-
-    def _force_kill(self):
-        if self._process and self._process.state() != QProcess.NotRunning:
-            self._process.kill()
-            self.log_line.emit("[取消] 已强制终止")
 
     def get_task_output_dir(self) -> str:
         return self._task_output_dir
@@ -191,33 +220,19 @@ class ExtractWorker(QObject):
     def get_log_path(self) -> str:
         return self._log_path
 
-    def _on_stdout(self):
-        if not self._process:
-            return
-        data = self._process.readAllStandardOutput().data().decode("utf-8", errors="replace")
-        self._buffer += data
-
-        # Emit complete lines
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
-            self._process_line(line.strip())
-
-    def _process_line(self, line: str):
+    def _on_line(self, line: str):
         if not line:
             return
 
-        # Never log passwords
         safe_line = _sanitize_line(line)
         self.log_line.emit(safe_line)
-
-        # Parse progress
         self._parse_progress(line)
 
         # Track task output directory from first "Output:" line
         if "Output:" in line and "extracted_" in line:
             m = re.search(r'extracted_\d{8}_\d{6}', line)
             if m:
-                out_base = self._find_output_base()
+                out_base = getattr(self._runner, "_output_base", "") if self._runner else ""
                 if out_base:
                     self._task_output_dir = str(Path(out_base) / m.group(0))
                     self._log_path = str(Path(self._task_output_dir) / "_extract_log.jsonl")
@@ -227,9 +242,6 @@ class ExtractWorker(QObject):
             m = re.search(r'Log:\s+(.+)', line)
             if m:
                 self._log_path = m.group(1).strip()
-
-    def _find_output_base(self) -> str | None:
-        return getattr(self, "_output_base", None)
 
     def _parse_progress(self, line: str):
         if "Phase 1: Scanning" in line:
@@ -241,15 +253,13 @@ class ExtractWorker(QObject):
             self.progress_update.emit(15, 100)
             self.status_update.emit("正在解压...")
         elif "Extracting:" in line and "] Extracting:" in line:
-            # [1/5] Extracting: file.zip ...
             m = re.search(r'\[(\d+)/(\d+)\]', line)
             if m:
                 i, n = int(m.group(1)), int(m.group(2))
                 pct = 15 + int((i / max(n, 1)) * 65)
                 self._current_progress = pct
                 self.progress_update.emit(pct, 100)
-            # Extract filename
-            m2 = _re.search(r'Extracting:\s+(.+?)\s+\.{3}', line)
+            m2 = re.search(r'Extracting:\s+(.+?)\s+\.{3}', line)
             if m2:
                 self.file_update.emit(m2.group(1))
         elif "Post-processing" in line:
@@ -261,12 +271,7 @@ class ExtractWorker(QObject):
             self.progress_update.emit(95, 100)
             self.status_update.emit("即将完成...")
 
-    def _on_finished(self, exit_code: int, exit_status: QProcess.ExitStatus):
-        # Flush remaining buffer
-        if self._buffer.strip():
-            self._process_line(self._buffer.strip())
-            self._buffer = ""
-
+    def _on_thread_finished(self, exit_code: int, _task_dir: str, _log: str):
         if self._was_cancelled:
             self.progress_update.emit(0, 100)
             self.status_update.emit("已取消")
@@ -274,11 +279,6 @@ class ExtractWorker(QObject):
             return
 
         self.progress_update.emit(100, 100)
-
-        if exit_status == QProcess.CrashExit:
-            self.status_update.emit("进程异常终止")
-            self.finished.emit(False, {})
-            return
 
         success = exit_code == 0
         stats = {}
@@ -304,18 +304,6 @@ class ExtractWorker(QObject):
                 pass
 
         self.finished.emit(success, stats)
-
-    def _on_error(self, error: QProcess.ProcessError):
-        msg = {
-            QProcess.FailedToStart: "无法启动解压程序，请检查 auto_extract 是否存在",
-            QProcess.TimedOut: "进程超时",
-            QProcess.WriteError: "写入错误",
-            QProcess.ReadError: "读取错误",
-            QProcess.UnknownError: "未知错误",
-        }.get(error, f"进程错误: {error}")
-        self.log_line.emit(f"[错误] {msg}")
-        self.status_update.emit("发生错误")
-        self.finished.emit(False, {})
 
 
 def _sanitize_line(line: str) -> str:

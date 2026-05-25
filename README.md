@@ -110,6 +110,72 @@ xcrun notarytool submit dist/Auto\ Extractor.app --apple-id ... --team-id ... --
 
 自用可以不签名。
 
+## 自用 DMG 打包（无需 Python / 7-Zip）
+
+以下步骤将 App 打包为独立 `.app` 和 `.dmg`，用户电脑不需要安装 Python 或 7-Zip。
+
+### 1. 安装依赖
+
+```bash
+pip install -r requirements.txt
+```
+
+### 2. 确认内置 7zz
+
+```bash
+ls -l resources/bin/7zz
+chmod +x resources/bin/7zz
+```
+
+如果没有内置 7zz，可以从 Homebrew 复制：
+
+```bash
+brew install p7zip
+cp /opt/homebrew/Cellar/p7zip/*/lib/p7zip/7z resources/bin/7zz
+chmod +x resources/bin/7zz
+```
+
+### 3. 构建 App
+
+```bash
+bash packaging/build_app.sh
+```
+
+### 4. 测试 App
+
+```bash
+open "dist/Auto Extractor.app"
+```
+
+### 5. 构建 DMG
+
+```bash
+bash packaging/build_dmg.sh
+```
+
+### 6. 安装方式
+
+1. 打开 `dist/Auto Extractor.dmg`
+2. 将 `Auto Extractor.app` 拖入 `Applications`
+3. 从 `Applications` 启动
+
+### 7. 未签名 App 提示
+
+因为是自用未签名版本，macOS 可能提示无法验证开发者。
+
+解决方式：
+- 在 Finder 中**右键点击** `Auto Extractor.app`
+- 选择"打开"
+- 在弹出的对话框中再次确认"打开"
+
+### 8. 说明
+
+- 本版本**不需要**用户安装 Python
+- 本版本**不需要**用户安装 7-Zip
+- App 内置 7zz 解压组件
+- 本版本没有做 Apple Developer 签名和 notarization
+- 如果未来需要分发给其他用户，需要 Developer ID 签名和 notarization
+
 ## 已知限制
 
 - 需要 macOS 10.15+ (Qt 6 要求)

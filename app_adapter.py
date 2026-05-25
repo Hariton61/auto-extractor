@@ -57,17 +57,27 @@ def _get_app_bundle_path() -> Path | None:
 
 
 def _find_bundled_7zz() -> str | None:
-    """在 .app bundle 的 Resources/bin/ 中查找 7zz。"""
+    """在 .app bundle 中查找 7zz。
+
+    支持以下路径:
+      - Contents/Resources/bin/          (py2app, 手动复制)
+      - Contents/Frameworks/Resources/bin/ (PyInstaller onedir)
+    """
     bundle = _get_app_bundle_path()
     if bundle is None:
         return None
-    for name in _BINARY_NAMES:
-        candidate = bundle / "Contents" / "Resources" / "bin" / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-        # 存在但没有执行权限 — 尝试修复
-        if candidate.is_file():
-            return str(candidate)
+    _contents = bundle / "Contents"
+    search_paths = [
+        _contents / "Resources" / "bin",
+        _contents / "Frameworks" / "Resources" / "bin",
+    ]
+    for base in search_paths:
+        for name in _BINARY_NAMES:
+            candidate = base / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+            if candidate.is_file():
+                return str(candidate)
     return None
 
 
